@@ -26,7 +26,7 @@ else
 end
 
 StatsAPI.mod = mod
-StatsAPI.VERSION = "1.0.0"
+StatsAPI.VERSION = "1.0.7" -- keep equal to <version> in metadata.xml
 StatsAPI.DEBUG = StatsAPI.DEBUG == true
 StatsAPI._runtimePendingNoticeChecked = false
 local DISPLAY_MODE_LAST = "last"
@@ -1053,6 +1053,11 @@ function StatsAPI:SetDisplayOffsetY(offsetY)
     self:SetDisplayOffsets(currentX, offsetY)
 end
 
+function StatsAPI.IsFinite(value)
+    return type(value) == "number" and value == value
+        and value ~= math.huge and value ~= -math.huge
+end
+
 function StatsAPI:GetPlayerInstanceKey(player)
     if not player then
         return nil
@@ -1073,7 +1078,37 @@ function StatsAPI:GetPlayerInstanceKey(player)
     return "t" .. tostring(player:GetPlayerType())
 end
 
--- Returns a key based on the player's co-op slot index (player:GetPlayerNum()).
+-- Index i for which Isaac.GetPlayer(i) is this player, or nil. The other body of a
+-- listed player (The Soul, or the hidden Tainted Lazarus with REPENTOGON) shares its index.
+function StatsAPI:GetPlayerSlot(player)
+    if not player or type(GetPtrHash) ~= "function" then
+        return nil
+    end
+
+    local ok, slot = pcall(function()
+        local hash = GetPtrHash(player)
+        local last = Game():GetNumPlayers() - 1
+        for i = 0, last do
+            local listed = Isaac.GetPlayer(i)
+            if listed and GetPtrHash(listed) == hash then
+                return i
+            end
+        end
+        for i = 0, last do
+            local listed = Isaac.GetPlayer(i)
+            for _, method in ipairs({ "GetSubPlayer", "GetFlippedForm" }) do
+                local found, other = pcall(function() return listed[method](listed) end)
+                if found and other and GetPtrHash(other) == hash then
+                    return i
+                end
+            end
+        end
+        return nil
+    end)
+    return ok and slot or nil
+end
+
+-- Returns a key based on the player's co-op slot index (GetPlayerSlot).
 -- Unlike GetPlayerInstanceKey (which is per character entity / InitSeed),
 -- this key stays constant for a given co-op slot even if the underlying
 -- EntityPlayer object changes (e.g. Tainted Lazarus flip).
@@ -1083,11 +1118,9 @@ function StatsAPI:GetPlayerNumKey(player)
         return nil
     end
 
-    local ok, num = pcall(function()
-        return player:GetPlayerNum()
-    end)
-    if ok and type(num) == "number" then
-        return "n" .. tostring(num)
+    local slot = self:GetPlayerSlot(player)
+    if slot then
+        return "n" .. tostring(slot)
     end
 
     -- Fallback: use PlayerType as a rough slot approximation
@@ -1127,9 +1160,24 @@ function StatsAPI:GetPlayerRunData(player)
     return self._runData.players[key]
 end
 
+-- json writes inf and nan as bare words that it cannot read back, which would lose
+-- the whole file (settings included), so such numbers are left out of the copy.
+local function _copyFinite(value)
+    if type(value) ~= "table" then
+        return value
+    end
+    local copy = {}
+    for key, item in pairs(value) do
+        if type(item) ~= "number" or StatsAPI.IsFinite(item) then
+            copy[key] = _copyFinite(item)
+        end
+    end
+    return copy
+end
+
 function StatsAPI:SaveRunData()
     local payload = {
-        runData = self._runData,
+        runData = _copyFinite(self._runData),
         settings = _normalizeSettings(self.settings)
     }
     local raw = _getRawModData(self.mod)
@@ -1249,8 +1297,10 @@ mod:AddCallback(ModCallbacks.MC_EXECUTE_CMD, function(_, cmd, args)
     end
 end)
 
+-- The queue is a development tool (watch.sh): it reads the save file and runs
+-- console commands found there, so it only works while debug mode is on.
 local function _safePollRuntimeQueue()
-    if Isaac.GetFrameCount() < 1 then
+    if not StatsAPI.DEBUG or Isaac.GetFrameCount() < 1 then
         return
     end
     if StatsAPI and type(StatsAPI.PollRuntimeQueue) == "function" then
@@ -1274,7 +1324,16 @@ StatsAPI:LoadRunData()
 
 local function requireFreshModule(modulePath)
     local loadedTable = package and package.loaded
-    if type(loadedTable) == "table" then
+    if type(loadedTable) ~= "table" then
+        -- The game hides package without --luadebug. After a luamod, require then returns
+        -- the cached module, and the callbacks that luamod removed never come back (1.9.7.20).
+        if type(include) == "function" then
+            local ok, result = pcall(include, modulePath)
+            if ok then
+                return true, result
+            end
+        end
+    else
         loadedTable[modulePath] = nil
 
         -- Some loaders may cache by slash-form path too.
@@ -1422,7 +1481,7 @@ mod:AddCallback(ModCallbacks.MC_POST_GAME_STARTED, function()
     if not _mcmSetupDone then
         trySetupMCM()
     end
-    if StatsAPI and type(StatsAPI.TryConsumePendingRuntimeNotice) == "function" then
+    if StatsAPI.DEBUG and type(StatsAPI.TryConsumePendingRuntimeNotice) == "function" then
         StatsAPI:TryConsumePendingRuntimeNotice()
     end
 end)
@@ -1441,21 +1500,28 @@ end
 -- Save/Load Callbacks
 ---------------------------------------------
 
+local function saveAllPlayers()
+    if StatsAPI.stats and StatsAPI.stats.unifiedMultipliers then
+        StatsAPI.stats.unifiedMultipliers:SaveAllPlayers()
+    end
+    StatsAPI:SaveRunData()
+end
+
 -- Save data on game exit
 mod:AddCallback(ModCallbacks.MC_PRE_GAME_EXIT, function(_, shouldSave)
     if shouldSave then
-        -- Save unified multiplier data for all players
-        if StatsAPI.stats and StatsAPI.stats.unifiedMultipliers then
-            local numPlayers = Game():GetNumPlayers()
-            for i = 0, numPlayers - 1 do
-                local player = Isaac.GetPlayer(i)
-                if player then
-                    StatsAPI.stats.unifiedMultipliers:SaveToSaveManager(player)
-                end
-            end
-        end
-        StatsAPI:SaveRunData()
+        saveAllPlayers()
         StatsAPI.printDebug("Game exit: data saved")
+    end
+    StatsAPI._runPhase = "ended"
+end)
+
+-- Also save on every new floor, so a crash loses at most one floor. The first floor
+-- event of a run comes before MC_POST_GAME_STARTED, when a continued run is not loaded yet.
+mod:AddCallback(ModCallbacks.MC_POST_NEW_LEVEL, function()
+    if StatsAPI._runPhase == "active" then
+        saveAllPlayers()
+        StatsAPI.printDebug("New floor: data saved")
     end
 end)
 

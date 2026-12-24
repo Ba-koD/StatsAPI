@@ -21,6 +21,9 @@ Options:
   --debounce <seconds>  Debounce time in seconds (default: 0.45)
   --also-restart        Enqueue `restart` after `luamod`
   -h, --help            Show this help
+
+The game only reads the queue while StatsAPI debug mode is on
+(console command `statutils_debug`, or Mod Config Menu).
 EOF
 }
 

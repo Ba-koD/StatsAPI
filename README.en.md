@@ -112,7 +112,7 @@ um:SetItemMultiplierDisabled(player, ITEM_KEY, "Damage", false)
 #### 2-2. Remove/Disable APIs
 
 - `RemoveItemMultiplier(player, itemID, statType)`
-  - Removes multiplier only
+  - Removes the multiplier, addition and additive multiplier of that `itemID + statType`
 - `SetItemMultiplierDisabled(player, itemID, statType, disabled)`
   - Disables/enables an existing multiplier entry without deleting it
   - `true` = disable, `false` = enable
@@ -166,11 +166,12 @@ Speed cap APIs:
 #### 2-6. Player-Slot API (`playerMultipliers`)
 
 `StatsAPI.stats.unifiedMultipliers` stores data keyed by **character entity** (`player.InitSeed`).  
-`StatsAPI.stats.playerMultipliers` stores data keyed by **player slot number** (`player:GetPlayerNum()`).
+`StatsAPI.stats.playerMultipliers` stores data keyed by **player slot number** (`StatsAPI:GetPlayerSlot(player)`).  
+`GetPlayerSlot` returns the `i` of `Isaac.GetPlayer(i)`. Another body that is not in the player list (The Soul, and with REPENTOGON the hidden Tainted Lazarus form) has the number of its owner. It returns `nil` when the player is not found.
 
 **Key difference:** The slot key remains constant even when the underlying `EntityPlayer` object changes (e.g. Tainted Lazarus flip), so slot data persists across character transformations.
 
-**Persistence note:** `unifiedMultipliers` is saved/restored through StatsAPI save data. `playerMultipliers` is runtime slot state, so re-register it on continue if it must survive a game restart.
+**Persistence note:** `unifiedMultipliers` is saved/restored through StatsAPI save data. `playerMultipliers` is runtime slot state that is never written to a file. It is still there when you go to the menu and continue the same run without closing the game, but after a game restart your mod has to register it again.
 
 **Co-op use case:** Track effects per human player slot (slot 0 = Player 1, slot 1 = Player 2) independently of which character each player is using.
 
@@ -243,7 +244,8 @@ mod:AddCallback(ModCallbacks.MC_POST_PEFFECT_UPDATE, function(_, player)
     if not StatsAPI then return end
     local pm = StatsAPI.stats.playerMultipliers
 
-    local slot = player:GetPlayerNum()
+    local slot = StatsAPI:GetPlayerSlot(player)
+    if not slot then return end
     local now  = player:GetCollectibleNum(ITEM_ID)
     local prev = lastCount[slot] or 0
 
@@ -342,15 +344,19 @@ print(VM:GetGameVersion(), VM:GetPlayerDamageMultiplier(player), VM:GetPlayerFir
 1. External mod calls a `SetItem*` API
 2. Internal player data is updated and `RecalculateStatMultiplier` runs
 3. Target cache flag is queued in `pendingCache`
-4. `MC_POST_UPDATE` flushes queue with `AddCacheFlags` + `EvaluateItems`
+4. `MC_POST_UPDATE` flushes the queues of both systems together with `AddCacheFlags` + `EvaluateItems`
 5. `MC_EVALUATE_CACHE` applies final values to actual player stats
+6. Of the values registered during that evaluation, only stats whose totals really changed are evaluated again on the next update
 
 #### 3-3. Save/Load Flow
 
-- `MC_PRE_GAME_EXIT`: saves per-player multiplier state
-- `MC_POST_GAME_STARTED`:
-  - New run: clear data
-  - Continue run: load data and re-evaluate cache
+- `MC_PRE_GAME_EXIT` and every new floor (`MC_POST_NEW_LEVEL`): saves per-player multiplier state, including hidden forms that are not in the player list
+- First `MC_POST_PLAYER_INIT` after a run ended: clears the data of that run
+  - Values registered from here until `MC_POST_GAME_STARTED` (starting items, for example) stay in the new run.
+- `MC_POST_GAME_STARTED`: reads the settings of the current save slot again, then
+  - New run: drops the saved data of the last run
+  - Continue run: loads saved data (it replaces unified values registered before this point)
+  - Re-evaluates the whole cache
 
 <a id="en-4-files"></a>
 ### 4) File Roles
@@ -362,7 +368,7 @@ print(VM:GetGameVersion(), VM:GetPlayerDamageMultiplier(player), VM:GetPlayerFir
   - Creates global `StatsAPI`
   - Logging/debug/save system
   - Sub-module loading
-  - Exit-time save callback
+  - Save callbacks for game exit and new floors
 
 - `scripts/lib/stats.lua`
   - Core logic
@@ -383,6 +389,14 @@ print(VM:GetGameVersion(), VM:GetPlayerDamageMultiplier(player), VM:GetPlayerFir
   - Provides `isSelfInflictedDamage(flags, source)`
   - Self-damage detection helper from flag/source context
 
+- `tests/`
+  - Regression tests that run the mod's real files on a fake game API: `python tests/test_statsapi.py` (needs `lupa`)
+  - The game does not read this folder.
+
+- `watch.sh`
+  - Development tool that sends `luamod` when a file changes. It only works while debug mode is on
+    in the game (console command `statutils_debug`, or Mod Config Menu).
+
 <a id="en-5-notes"></a>
 ### 5) Common Pitfalls
 
@@ -392,6 +406,7 @@ print(VM:GetGameVersion(), VM:GetPlayerDamageMultiplier(player), VM:GetPlayerFir
 - If Mod Config Menu is installed, you can toggle HUD rendering at `StatsAPI > Display > Multiplier HUD`, and choose `Last Multiplier / Final Multiplier / Both` at `HUD Display Mode`.
 - You can configure `Hold To Show`, `Fade In`, and `Fade Out` independently (in seconds) at `StatsAPI > Timing`.
 - HUD position follows Isaac's `Options.HUDOffset`, and can be fine-tuned with `StatsAPI > Display > HUD Offset X/Y`.
+- Numbers must be finite. Infinity and NaN are not registered and log an error.
 - `RemoveItemAddition` removes additive multiplier data as well.
 - `statType` typos/case mismatch will not apply.
 - Always check `if not StatsAPI then return end` before calling API.

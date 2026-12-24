@@ -13,6 +13,7 @@ asks for them.
 - Per-stat apply modules: `scripts/lib/stats/*.lua`
 - Vanilla multiplier helpers: `scripts/lib/vanilla_multipliers.lua`
 - Damage source helper: `scripts/lib/damage_utils.lua`
+- Regression tests: `tests/` (fake game API, not read by the game)
 - User docs: `README.en.md`, `README.ko.md`
 
 ## Worktree Rules
@@ -83,7 +84,23 @@ asks for them.
 - `unifiedMultipliers` is saved/restored through StatsAPI save data.
 - The cache queue itself is runtime state and should not be treated as durable.
 - `playerMultipliers` is runtime slot state. If another mod needs it after a
-  continue/restart, that mod should re-register its player-slot effects.
+  game restart, that mod should re-register its player-slot effects.
+- Run boundary: `StatsAPI._runPhase` goes `"ended"` (`MC_PRE_GAME_EXIT`) -> `"starting"`
+  (first `MC_POST_PLAYER_INIT`, where the last run's tables are cleared) -> `"active"`
+  (`MC_POST_GAME_STARTED`). Do not clear tables in `MC_POST_GAME_STARTED`: starting items
+  have registered by then. The same seed gives the same `InitSeed`, so tables that are not
+  cleared come back in the next run.
+- Save every table in `unifiedMultipliers`, not just the listed players: a hidden Tainted
+  Lazarus form is not in the player list.
+- json cannot read back inf or nan. Check numbers with `StatsAPI.IsFinite` when they come in.
+
+## Cache Queue
+
+- One `MC_POST_UPDATE` callback flushes both systems. Mods register in `MC_EVALUATE_CACHE`,
+  so every flush queues their stats again. Only stats whose totals differ from what was
+  applied stay queued. Keeping all of them would evaluate forever; dropping all of them
+  loses changes made during an evaluation.
+- `CACHE_ALL` contains the other flags. Never add it to them.
 - If changing persistence, update both code and README examples/notes.
 
 ## Documentation
@@ -96,6 +113,9 @@ asks for them.
 
 ## Verification
 
+- Run `python tests/test_statsapi.py` (needs `lupa` and the installed game). Add a case to
+  `tests/cases.lua` for every bug you fix. Pass an older copy of the mod as an argument to
+  see that the new case fails there.
 - Parse changed Lua files with `luaparse` when possible.
 - Do not rely on a full-tree `luaparse` pass as a clean signal: the existing
   `scripts/lib/damage_utils.lua` uses Lua bitwise syntax such as `flag & ...`,

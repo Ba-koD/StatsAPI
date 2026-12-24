@@ -112,7 +112,7 @@ um:SetItemMultiplierDisabled(player, ITEM_KEY, "Damage", false)
 #### 2-2. 해제/비활성화 API
 
 - `RemoveItemMultiplier(player, itemID, statType)`
-  - multiplier만 제거
+  - 해당 `itemID + statType`의 multiplier + addition + additive multiplier를 모두 제거
 - `SetItemMultiplierDisabled(player, itemID, statType, disabled)`
   - multiplier 엔트리를 삭제하지 않고 비활성화/재활성화
   - `true` = disable, `false` = enable
@@ -167,12 +167,13 @@ Speed 상한 API:
 #### 2-6. 플레이어 슬롯 API (`playerMultipliers`)
 
 `StatsAPI.stats.unifiedMultipliers`는 **캐릭터 엔터티(`player.InitSeed`)** 기준으로 데이터를 저장합니다.  
-`StatsAPI.stats.playerMultipliers`는 **플레이어 슬롯 번호(`player:GetPlayerNum()`)** 기준으로 저장합니다.
+`StatsAPI.stats.playerMultipliers`는 **플레이어 슬롯 번호(`StatsAPI:GetPlayerSlot(player)`)** 기준으로 저장합니다.  
+`GetPlayerSlot`은 `Isaac.GetPlayer(i)`의 `i`를 돌려줍니다. 목록에 없는 다른 몸(The Soul, REPENTOGON에서는 숨은 Tainted Lazarus 폼)은 주인과 같은 번호이고, 찾지 못하면 `nil`입니다.
 
 **차이점:** 같은 슬롯이면 캐릭터 변신 후에도 데이터가 유지됩니다.  
 예: Tainted Lazarus 플립 — 두 폼이 슬롯 0을 공유하므로 같은 배율 데이터를 봅니다.
 
-**저장 범위:** `unifiedMultipliers`는 StatsAPI 저장 데이터로 복원됩니다. `playerMultipliers`는 런타임 슬롯 상태라 게임 재부팅/이어하기 후에도 필요하면 외부 모드가 다시 등록해야 합니다.
+**저장 범위:** `unifiedMultipliers`는 StatsAPI 저장 데이터로 복원됩니다. `playerMultipliers`는 파일에 저장하지 않는 런타임 슬롯 상태입니다. 게임을 끄지 않고 메뉴에 갔다가 같은 런을 이어하면 남아 있지만, 게임을 다시 켜면 외부 모드가 다시 등록해야 합니다.
 
 **코옵에서의 활용:** 플레이어 1(슬롯 0)과 플레이어 2(슬롯 1)의 효과를 분리 관리할 때 유용합니다.
 
@@ -245,7 +246,8 @@ mod:AddCallback(ModCallbacks.MC_POST_PEFFECT_UPDATE, function(_, player)
     if not StatsAPI then return end
     local pm = StatsAPI.stats.playerMultipliers
 
-    local slot = player:GetPlayerNum()
+    local slot = StatsAPI:GetPlayerSlot(player)
+    if not slot then return end
     local now  = player:GetCollectibleNum(ITEM_ID)
     local prev = lastCount[slot] or 0
 
@@ -341,15 +343,19 @@ print(VM:GetGameVersion(), VM:GetPlayerDamageMultiplier(player), VM:GetPlayerFir
 1. 외부 모드가 `SetItem*` 호출
 2. 내부에서 플레이어별 데이터 갱신 + `RecalculateStatMultiplier` 실행
 3. 해당 스탯 캐시 갱신을 `pendingCache`에 큐잉
-4. `MC_POST_UPDATE`에서 큐를 모아서 `AddCacheFlags` + `EvaluateItems`
+4. `MC_POST_UPDATE`에서 큐를 모아서 `AddCacheFlags` + `EvaluateItems` (두 시스템의 큐를 한 번에 처리)
 5. `MC_EVALUATE_CACHE`에서 실제 스탯에 반영
+6. 이 평가 도중에 등록된 값은 합계가 실제로 달라진 스탯만 다음 업데이트에서 다시 평가
 
 #### 3-3. 저장/복원
 
-- `MC_PRE_GAME_EXIT`에서 플레이어별 multiplier 데이터 저장
-- `MC_POST_GAME_STARTED`에서
-  - 새 런: 데이터 초기화
-  - 이어하기: 저장 데이터 로드 후 캐시 재평가
+- `MC_PRE_GAME_EXIT`와 새 층(`MC_POST_NEW_LEVEL`)에서 플레이어별 multiplier 데이터 저장 (목록에 없는 숨은 폼 포함)
+- 런이 끝난 뒤 첫 `MC_POST_PLAYER_INIT`에서 지난 런의 데이터 초기화
+  - 이때부터 `MC_POST_GAME_STARTED` 전까지 등록한 값(시작 아이템 등)은 새 런에서 유지됩니다.
+- `MC_POST_GAME_STARTED`에서 현재 저장 칸의 설정을 다시 읽고
+  - 새 런: 저장된 지난 런 데이터 폐기
+  - 이어하기: 저장 데이터 로드 (이보다 먼저 등록한 unified 값은 저장된 값으로 대체)
+  - 그 뒤 전체 캐시 재평가
 
 <a id="kr-4-files"></a>
 ### 4) 파일별 역할
@@ -361,7 +367,7 @@ print(VM:GetGameVersion(), VM:GetPlayerDamageMultiplier(player), VM:GetPlayerFir
   - 전역 `StatsAPI` 생성
   - 로그/디버그/저장 시스템
   - 하위 모듈 로드
-  - 종료 시 저장 콜백 등록
+  - 종료 시와 새 층의 저장 콜백 등록
 
 - `scripts/lib/stats.lua`
   - 핵심 로직
@@ -382,6 +388,14 @@ print(VM:GetGameVersion(), VM:GetPlayerDamageMultiplier(player), VM:GetPlayerFir
   - `isSelfInflictedDamage(flags, source)` 제공
   - 피해 플래그/소스 기반 자해 판정 유틸
 
+- `tests/`
+  - 가짜 게임 API 위에서 모드 파일을 그대로 돌리는 회귀 시험. `python tests/test_statsapi.py` (`lupa` 필요)
+  - 게임은 이 폴더를 읽지 않습니다.
+
+- `watch.sh`
+  - 파일이 바뀌면 `luamod`를 보내는 개발 도구. 게임에서 디버그 모드를 켜야 동작합니다
+    (콘솔 `statutils_debug` 또는 Mod Config Menu).
+
 <a id="kr-5-notes"></a>
 ### 5) 자주 헷갈리는 포인트
 
@@ -391,6 +405,7 @@ print(VM:GetGameVersion(), VM:GetPlayerDamageMultiplier(player), VM:GetPlayerFir
 - Mod Config Menu가 설치되어 있으면 `StatsAPI > Display > Multiplier HUD`에서 표시 ON/OFF, `HUD Display Mode`에서 `Last Multiplier / Final Multiplier / Both` 선택이 가능합니다.
 - `StatsAPI > Timing`에서 `Hold To Show`, `Fade In`, `Fade Out`을 각각 초 단위로 조절할 수 있습니다.
 - HUD 위치는 Isaac `Options.HUDOffset`을 따라가며, `StatsAPI > Display > HUD Offset X/Y`로 추가 미세 조정할 수 있습니다.
+- 숫자 인자는 유한해야 합니다. 무한대나 NaN은 등록하지 않고 오류를 기록합니다.
 - `RemoveItemAddition`은 addition만 지우는 함수가 아니라 additive multiplier도 같이 지웁니다.
 - `statType` 오타/대소문자 불일치는 적용되지 않습니다.
 - 외부 모드에서는 항상 `if not StatsAPI then return end` 체크를 먼저 두는 게 안전합니다.

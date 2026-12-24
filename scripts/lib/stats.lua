@@ -39,14 +39,6 @@ LoadStatsSubmodule("scripts.lib.stats.shared")
 local StatsShared = StatsAPI.stats.shared or {}
 local NormalizeStatType = StatsShared.NormalizeStatType or function(statType) return statType end
 local ClampMoveSpeed = StatsShared.ClampMoveSpeed or function(value) return value end
-local _safeSPSFromFireDelay = StatsShared.SafeSPSFromFireDelay or function(maxFireDelay)
-    return 30 / math.max(0.001, ((type(maxFireDelay) == "number" and maxFireDelay or 0) + 1))
-end
-local _safeFireDelayFromSPS = StatsShared.SafeFireDelayFromSPS or function(sps)
-    local safeSPS = math.max(0.01, type(sps) == "number" and sps or 0.01)
-    return (30 / safeSPS) - 1, safeSPS
-end
-local _clampFireDelay = StatsShared.ClampFireDelay or function(maxFireDelay) return maxFireDelay end
 
 -- base stats
 StatsAPI.stats.BASE_STATS = {
@@ -88,7 +80,8 @@ function StatsAPI.stats.unifiedMultipliers:InitPlayer(player)
             statMultipliers = {},
             lastUpdateFrame = 0,
             sequenceCounter = 0,
-            pendingCache = {}
+            pendingCache = {},
+            applied = {}
         }
         StatsAPI.printDebug(string.format("Unified Multipliers: Initialized for player %s", playerID))
     end
@@ -181,7 +174,8 @@ end
 
 -- Add or update multiplier for a specific item and stat
 function StatsAPI.stats.unifiedMultipliers:SetItemMultiplier(player, itemID, statType, multiplier, description)
-    if not player or not itemID or not statType or not multiplier then
+    multiplier = tonumber(multiplier)
+    if not player or not itemID or not statType or not StatsAPI.IsFinite(multiplier) then
         StatsAPI.printError("SetItemMultiplier: Invalid parameters")
         return
     end
@@ -222,6 +216,9 @@ function StatsAPI.stats.unifiedMultipliers:SetItemMultiplier(player, itemID, sta
         self[playerID].sequenceCounter = self[playerID].sequenceCounter + 1
     end
     local currentSequence = self[playerID].sequenceCounter
+    if not willAdvanceSequence and type(existing.sequence) == "number" then
+        currentSequence = existing.sequence
+    end
 
     if willAdvanceSequence then
         StatsAPI.printDebug(string.format("  Advancing sequence to %d for %s", currentSequence, key))
@@ -237,7 +234,7 @@ function StatsAPI.stats.unifiedMultipliers:SetItemMultiplier(player, itemID, sta
         disabled = existing and existing.disabled == true or false
     }
 
-    StatsAPI.printDebug(string.format("  Stored: Item %s %s = %.2fx (Sequence: %d)", tostring(itemID), statType, multiplier, self[playerID].sequenceCounter))
+    StatsAPI.printDebug(string.format("  Stored: Item %s %s = %.2fx (Sequence: %d)", tostring(itemID), statType, multiplier, currentSequence))
 
     StatsAPI.printDebug(string.format("  Current multipliers for item %s:", tostring(itemID)))
     for stat, data in pairs(self[playerID].itemMultipliers[itemID]) do
@@ -251,7 +248,7 @@ end
 -- Multiply an existing multiplier entry (same source/stat) instead of overwriting it.
 -- If no entry exists yet, starts from 1.0 and applies the factor.
 function StatsAPI.stats.unifiedMultipliers:MultiplyItemMultiplier(player, itemID, statType, factor, description)
-    if not player or not itemID or not statType or type(factor) ~= "number" then
+    if not player or not itemID or not statType or not StatsAPI.IsFinite(factor) then
         StatsAPI.printError("MultiplyItemMultiplier: Invalid parameters")
         return nil
     end
@@ -264,6 +261,10 @@ function StatsAPI.stats.unifiedMultipliers:MultiplyItemMultiplier(player, itemID
         or nil
     local baseMultiplier = (existing and type(existing.value) == "number") and existing.value or 1.0
     local multiplied = baseMultiplier * factor
+    if not StatsAPI.IsFinite(multiplied) then
+        StatsAPI.printError("MultiplyItemMultiplier: Result is not a finite number")
+        return nil
+    end
 
     self:SetItemMultiplier(player, itemID, statType, multiplied, description or (existing and existing.description))
     return multiplied
@@ -271,7 +272,7 @@ end
 
 -- Add or update addition entry for a specific item and stat
 function StatsAPI.stats.unifiedMultipliers:SetItemAddition(player, itemID, statType, addition, description)
-    if not player or not itemID or not statType or type(addition) ~= "number" then
+    if not player or not itemID or not statType or not StatsAPI.IsFinite(addition) then
         StatsAPI.printError("SetItemAddition: Invalid parameters")
         return
     end
@@ -313,7 +314,7 @@ end
 
 -- Add or update additive-multiplier entry for a specific item and stat
 function StatsAPI.stats.unifiedMultipliers:SetItemAdditiveMultiplier(player, itemID, statType, multiplierValue, description)
-    if not player or not itemID or not statType or type(multiplierValue) ~= "number" then
+    if not player or not itemID or not statType or not StatsAPI.IsFinite(multiplierValue) then
         StatsAPI.printError("SetItemAdditiveMultiplier: Invalid parameters")
         return
     end
@@ -473,7 +474,7 @@ function StatsAPI.stats.unifiedMultipliers:RemovePlayerAddition(player, sourceKe
     return true
 end
 
--- Remove multiplier for a specific item and stat
+-- Remove everything a source registered for a stat: multiplier, addition and additive multiplier
 function StatsAPI.stats.unifiedMultipliers:RemoveItemMultiplier(player, itemID, statType)
     if not player or not itemID or not statType then return end
 
@@ -776,6 +777,79 @@ function StatsAPI.stats.unifiedMultipliers:ResetPlayer(player)
     StatsAPI.printDebug(string.format("Unified Multipliers: Reset for player %s", playerID))
 end
 
+-- Copy of a player's entries in the form that is written to the save file
+local function _serializePlayerEntries(data)
+    local function serializeItemKey(itemID)
+        if type(itemID) == "number" then
+            return "n_" .. tostring(itemID)
+        end
+        return "s_" .. tostring(itemID)
+    end
+
+    local serialItemMultipliers = {}
+    if data.itemMultipliers then
+        for itemID, perItem in pairs(data.itemMultipliers) do
+            local key = serializeItemKey(itemID)
+            serialItemMultipliers[key] = {}
+            for statType, entry in pairs(perItem) do
+                serialItemMultipliers[key][statType] = {
+                    value = entry.value,
+                    description = entry.description,
+                    sequence = entry.sequence,
+                    lastType = entry.lastType,
+                    disabled = entry.disabled == true
+                }
+            end
+        end
+    end
+
+    local serialItemAdditions = {}
+    if data.itemAdditions then
+        for itemID, perItem in pairs(data.itemAdditions) do
+            local key = serializeItemKey(itemID)
+            serialItemAdditions[key] = {}
+            for statType, entry in pairs(perItem) do
+                serialItemAdditions[key][statType] = {
+                    lastDelta = entry.lastDelta,
+                    cumulative = entry.cumulative,
+                    description = entry.description,
+                    sequence = entry.sequence,
+                    lastType = entry.lastType,
+                    eqMult = entry.eqMult,
+                    disabled = entry.disabled == true
+                }
+            end
+        end
+    end
+
+    local serialItemAdditiveMultipliers = {}
+    if data.itemAdditiveMultipliers then
+        for itemID, perItem in pairs(data.itemAdditiveMultipliers) do
+            local key = serializeItemKey(itemID)
+            serialItemAdditiveMultipliers[key] = {}
+            for statType, entry in pairs(perItem) do
+                serialItemAdditiveMultipliers[key][statType] = {
+                    lastDelta = entry.lastDelta,
+                    cumulative = entry.cumulative,
+                    description = entry.description,
+                    sequence = entry.sequence,
+                    lastType = entry.lastType,
+                    eqMult = entry.eqMult,
+                    firstAddMultFrame = entry.firstAddMultFrame,
+                    disabled = entry.disabled == true
+                }
+            end
+        end
+    end
+
+    return {
+        itemMultipliers = serialItemMultipliers,
+        itemAdditions = serialItemAdditions,
+        itemAdditiveMultipliers = serialItemAdditiveMultipliers,
+        statMultipliers = data.statMultipliers
+    }
+end
+
 -- Save multipliers (uses StatsAPI built-in save system)
 function StatsAPI.stats.unifiedMultipliers:SaveToSaveManager(player)
     if not player then return end
@@ -783,88 +857,64 @@ function StatsAPI.stats.unifiedMultipliers:SaveToSaveManager(player)
     local playerID = StatsAPI:GetPlayerInstanceKey(player)
     if not self[playerID] then return end
 
-    local playerSave = StatsAPI:GetPlayerRunData(player)
+    StatsAPI:GetPlayerRunData(player).unifiedMultipliers = _serializePlayerEntries(self[playerID])
+    StatsAPI.printDebug(string.format("Unified Multipliers: Saved for player %s", playerID))
+end
 
-    if playerSave then
-        local function serializeItemKey(itemID)
-            if type(itemID) == "number" then
-                return "n_" .. tostring(itemID)
-            end
-            return "s_" .. tostring(itemID)
+local function _isPlayerEntries(data)
+    return type(data) == "table" and type(data.itemMultipliers) == "table"
+end
+
+-- Save every player of this run, including the ones the player list leaves out
+-- (e.g. the hidden form of Tainted Lazarus).
+function StatsAPI.stats.unifiedMultipliers:SaveAllPlayers()
+    local players = StatsAPI._runData.players
+    for playerID, data in pairs(self) do
+        if _isPlayerEntries(data) then
+            players[playerID] = players[playerID] or {}
+            players[playerID].unifiedMultipliers = _serializePlayerEntries(data)
         end
-
-        local serialItemMultipliers = {}
-        if self[playerID].itemMultipliers then
-            for itemID, perItem in pairs(self[playerID].itemMultipliers) do
-                local key = serializeItemKey(itemID)
-                serialItemMultipliers[key] = {}
-                for statType, data in pairs(perItem) do
-                    serialItemMultipliers[key][statType] = {
-                        value = data.value,
-                        description = data.description,
-                        sequence = data.sequence,
-                        lastType = data.lastType,
-                        disabled = data.disabled == true
-                    }
-                end
-            end
-        end
-
-        local serialItemAdditions = {}
-        if self[playerID].itemAdditions then
-            for itemID, perItem in pairs(self[playerID].itemAdditions) do
-                local key = serializeItemKey(itemID)
-                serialItemAdditions[key] = {}
-                for statType, data in pairs(perItem) do
-                    serialItemAdditions[key][statType] = {
-                        lastDelta = data.lastDelta,
-                        cumulative = data.cumulative,
-                        description = data.description,
-                        sequence = data.sequence,
-                        lastType = data.lastType,
-                        eqMult = data.eqMult,
-                        disabled = data.disabled == true
-                    }
-                end
-            end
-        end
-
-        local serialItemAdditiveMultipliers = {}
-        if self[playerID].itemAdditiveMultipliers then
-            for itemID, perItem in pairs(self[playerID].itemAdditiveMultipliers) do
-                local key = serializeItemKey(itemID)
-                serialItemAdditiveMultipliers[key] = {}
-                for statType, data in pairs(perItem) do
-                    serialItemAdditiveMultipliers[key][statType] = {
-                        lastDelta = data.lastDelta,
-                        cumulative = data.cumulative,
-                        description = data.description,
-                        sequence = data.sequence,
-                        lastType = data.lastType,
-                        eqMult = data.eqMult,
-                        firstAddMultFrame = data.firstAddMultFrame,
-                        disabled = data.disabled == true
-                    }
-                end
-            end
-        end
-
-        playerSave.unifiedMultipliers = {
-            itemMultipliers = serialItemMultipliers,
-            itemAdditions = serialItemAdditions,
-            itemAdditiveMultipliers = serialItemAdditiveMultipliers,
-            statMultipliers = self[playerID].statMultipliers
-        }
-
-        local multCount = 0
-        for _ in pairs(serialItemMultipliers) do multCount = multCount + 1 end
-        local addCount = 0
-        for _ in pairs(serialItemAdditions) do addCount = addCount + 1 end
-        local addMultCount = 0
-        for _ in pairs(serialItemAdditiveMultipliers) do addMultCount = addMultCount + 1 end
-        StatsAPI.printDebug(string.format("Unified Multipliers: Saved for player %s (mults:%d, adds:%d, addMults:%d)",
-            playerID, multCount, addCount, addMultCount))
     end
+end
+
+-- Fill a player's table from its saved form
+local function _restorePlayerEntries(data, saved)
+    local function deserializeItemKey(key)
+        local id = tostring(key)
+        local num = id:match("^n_(-?%d+)$")
+        if num then
+            return tonumber(num)
+        end
+
+        local str = id:match("^s_(.+)$")
+        if str then
+            return str
+        end
+
+        -- Legacy compatibility (older saves used i_<number>)
+        local legacyNum = id:match("^i_(%d+)$")
+        if legacyNum then
+            return tonumber(legacyNum)
+        end
+
+        return key
+    end
+
+    local highestSequence = 0
+    for _, field in ipairs({ "itemMultipliers", "itemAdditions", "itemAdditiveMultipliers" }) do
+        data[field] = {}
+        for key, perItem in pairs(saved[field] or {}) do
+            data[field][deserializeItemKey(key)] = perItem
+            for _, entry in pairs(perItem) do
+                highestSequence = math.max(highestSequence, tonumber(entry.sequence) or 0)
+            end
+        end
+    end
+    data.statMultipliers = saved.statMultipliers or {}
+
+    -- New entries have to come after the restored ones, or the HUD keeps showing an old one as the last.
+    data.sequenceCounter = highestSequence
+    data.isRestored = true
 end
 
 -- Load multipliers (uses StatsAPI built-in save system)
@@ -872,92 +922,58 @@ function StatsAPI.stats.unifiedMultipliers:LoadFromSaveManager(player)
     if not player then return end
 
     local playerID = StatsAPI:GetPlayerInstanceKey(player)
-    local playerSave = StatsAPI:GetPlayerRunData(player)
+    local saved = StatsAPI:GetPlayerRunData(player).unifiedMultipliers
+    if type(saved) ~= "table" then return end
 
-    if playerSave and playerSave.unifiedMultipliers then
-        self:InitPlayer(player)
-        local function deserializeItemKey(key)
-            local id = tostring(key)
-            local num = id:match("^n_(-?%d+)$")
-            if num then
-                return tonumber(num)
-            end
+    self:InitPlayer(player)
+    _restorePlayerEntries(self[playerID], saved)
+    StatsAPI.printDebug(string.format("Unified Multipliers: Loaded for player %s", playerID))
 
-            local str = id:match("^s_(.+)$")
-            if str then
-                return str
-            end
-
-            -- Legacy compatibility (older saves used i_<number>)
-            local legacyNum = id:match("^i_(%d+)$")
-            if legacyNum then
-                return tonumber(legacyNum)
-            end
-
-            return key
-        end
-
-        self[playerID].itemMultipliers = {}
-        if playerSave.unifiedMultipliers.itemMultipliers then
-            for key, perItem in pairs(playerSave.unifiedMultipliers.itemMultipliers) do
-                local itemID = deserializeItemKey(key)
-                self[playerID].itemMultipliers[itemID] = perItem
-            end
-        end
-
-        self[playerID].itemAdditions = {}
-        if playerSave.unifiedMultipliers.itemAdditions then
-            for key, perItem in pairs(playerSave.unifiedMultipliers.itemAdditions) do
-                local itemID = deserializeItemKey(key)
-                self[playerID].itemAdditions[itemID] = perItem
-            end
-        end
-
-        self[playerID].itemAdditiveMultipliers = {}
-        if playerSave.unifiedMultipliers.itemAdditiveMultipliers then
-            for key, perItem in pairs(playerSave.unifiedMultipliers.itemAdditiveMultipliers) do
-                local itemID = deserializeItemKey(key)
-                self[playerID].itemAdditiveMultipliers[itemID] = perItem
-            end
-        end
-
-        self[playerID].statMultipliers = playerSave.unifiedMultipliers.statMultipliers or {}
-
-        local multCount = 0
-        for _ in pairs(self[playerID].itemMultipliers) do multCount = multCount + 1 end
-        local addCount = 0
-        for _ in pairs(self[playerID].itemAdditions) do addCount = addCount + 1 end
-        local addMultCount = 0
-        for _ in pairs(self[playerID].itemAdditiveMultipliers) do addMultCount = addMultCount + 1 end
-        StatsAPI.printDebug(string.format("Unified Multipliers: Loaded for player %s (mults:%d, adds:%d, addMults:%d)",
-            playerID, multCount, addCount, addMultCount))
-
-        local allStatTypes = {}
-        for statType, _ in pairs(self[playerID].statMultipliers) do
+    local allStatTypes = {}
+    for statType, _ in pairs(self[playerID].statMultipliers) do
+        allStatTypes[statType] = true
+    end
+    for _, itemData in pairs(self[playerID].itemMultipliers) do
+        for statType, _ in pairs(itemData) do
             allStatTypes[statType] = true
         end
-        for _, itemData in pairs(self[playerID].itemMultipliers) do
-            for statType, _ in pairs(itemData) do
-                allStatTypes[statType] = true
-            end
+    end
+    for _, itemData in pairs(self[playerID].itemAdditions) do
+        for statType, _ in pairs(itemData) do
+            allStatTypes[statType] = true
         end
-        for _, itemData in pairs(self[playerID].itemAdditions) do
-            for statType, _ in pairs(itemData) do
-                allStatTypes[statType] = true
-            end
+    end
+    for _, itemData in pairs(self[playerID].itemAdditiveMultipliers) do
+        for statType, _ in pairs(itemData) do
+            allStatTypes[statType] = true
         end
-        for _, itemData in pairs(self[playerID].itemAdditiveMultipliers) do
-            for statType, _ in pairs(itemData) do
-                allStatTypes[statType] = true
-            end
-        end
+    end
 
-        for statType, _ in pairs(allStatTypes) do
-            self:RecalculateStatMultiplier(player, statType)
-            StatsAPI.printDebug(string.format("[Unified] Recalculated %s after loading", statType))
-        end
+    for statType, _ in pairs(allStatTypes) do
+        self:RecalculateStatMultiplier(player, statType)
+        StatsAPI.printDebug(string.format("[Unified] Recalculated %s after loading", statType))
+    end
 
-        self._justLoaded = true
+    self._justLoaded = true
+end
+
+-- Load every saved player. One that is not in the player list right now gets its saved
+-- totals as they are, and they apply once that body is evaluated.
+function StatsAPI.stats.unifiedMultipliers:LoadAllPlayers()
+    local listed = {}
+    for i = 0, Game():GetNumPlayers() - 1 do
+        local player = Isaac.GetPlayer(i)
+        if player then
+            listed[StatsAPI:GetPlayerInstanceKey(player)] = true
+            self:LoadFromSaveManager(player)
+        end
+    end
+    for playerID, playerSave in pairs(StatsAPI._runData.players) do
+        if not listed[playerID] and string.match(playerID, "^s%d+$")
+            and type(playerSave) == "table" and type(playerSave.unifiedMultipliers) == "table" then
+            self[playerID] = { lastUpdateFrame = 0, pendingCache = {}, applied = {} }
+            _restorePlayerEntries(self[playerID], playerSave.unifiedMultipliers)
+        end
     end
 end
 
@@ -1036,6 +1052,7 @@ function StatsAPI.stats.multiplierDisplay:InitPlayer(player)
     if not self.playerData[playerID] then
         StatsAPI.printDebug(string.format("InitPlayer: Creating new player data for player ID %s", playerID))
         self.playerData[playerID] = {
+            needsRefresh = true, -- rows of values that were registered or loaded before this table
             displayStartFrame = 0,
             isDisplaying = false,
             tabDisplayStartFrame = 0,
@@ -1135,6 +1152,7 @@ function StatsAPI.stats.multiplierDisplay:RefreshFromUnified(player)
     local all = StatsAPI.stats.unifiedMultipliers:GetAllMultipliers(player)
     local hasAny = false
 
+    self.playerData[playerID].needsRefresh = nil
     self.playerData[playerID].unifiedData = {}
 
     for statType, data in pairs(all) do
@@ -1348,20 +1366,29 @@ local function GetSharedStatTextOffsetX(player)
     return maxWidth - referenceWidth
 end
 
-local _achievementsEnabledCache = nil
+local _achievementsEnabledCache = nil -- decided once per run, cleared in MC_POST_GAME_STARTED
 
 local function AreAchievementsEnabled()
     if type(_achievementsEnabledCache) == "boolean" then
         return _achievementsEnabledCache
     end
 
-    local enabled = false
-    local ok, machine = pcall(function()
-        return Isaac.Spawn(6, 11, 0, Vector(0, 0), Vector(0, 0), nil)
+    local ok, disallowed = pcall(function()
+        return Game():AchievementUnlocksDisallowed() -- REPENTOGON
     end)
-    if ok and machine then
-        enabled = machine:Exists()
-        machine:Remove()
+    local enabled = false
+    if ok and type(disallowed) == "boolean" then
+        enabled = not disallowed
+    else
+        -- A greed donation machine removes itself while achievements are blocked.
+        -- The fixed seed keeps the game's own random numbers untouched.
+        local spawned, machine = pcall(function()
+            return Game():Spawn(6, 11, Vector(0, 0), Vector(0, 0), nil, 0, 1)
+        end)
+        if spawned and machine then
+            enabled = machine:Exists()
+            machine:Remove()
+        end
     end
 
     _achievementsEnabledCache = enabled
@@ -1401,13 +1428,18 @@ end
 
 local VANILLA_STACK_EPSILON = 0.00001
 
-local function GetUnifiedSequenceCounter(player)
+local function GetUnifiedSequenceCounter(player, firstSync)
     local unified = StatsAPI and StatsAPI.stats and StatsAPI.stats.unifiedMultipliers
     if not unified or type(StatsAPI.GetPlayerInstanceKey) ~= "function" then
         return 0
     end
     local perPlayer = unified[StatsAPI:GetPlayerInstanceKey(player)]
-    return type(perPlayer) == "table" and tonumber(perPlayer.sequenceCounter) or 0
+    -- After a continue the order against vanilla sources is not known. The restored
+    -- custom entries stay on top, and only sources that appear later go above them.
+    if type(perPlayer) ~= "table" or (firstSync and perPlayer.isRestored) then
+        return 0
+    end
+    return tonumber(perPlayer.sequenceCounter) or 0
 end
 
 -- Vanilla multiplier sources are kept as a stack (bottom -> top) in the order they
@@ -1438,7 +1470,7 @@ local function SyncVanillaDisplayStack(player, data, statType, sources)
         end
     end
 
-    local sequence = GetUnifiedSequenceCounter(player)
+    local sequence = GetUnifiedSequenceCounter(player, data.vanillaStack[statType] == nil)
     for _, source in ipairs(sources) do
         if not kept[source.key] then
             nextStack[#nextStack + 1] = { key = source.key, value = source.value, sequence = sequence }
@@ -1809,6 +1841,11 @@ function StatsAPI.stats.multiplierDisplay:RenderPlayer(player, renderIndex, hasB
     self:InitPlayer(player)
     local playerID = StatsAPI:GetPlayerInstanceKey(player)
     local data = self.playerData[playerID]
+    if data.needsRefresh then
+        local startFrame = data.isDisplaying and data.displayStartFrame
+        self:RefreshFromUnified(player)
+        data.displayStartFrame = startFrame or data.displayStartFrame
+    end
 
     local vanillaChanged = SyncVanillaOnlyDisplayData(player, data)
     if vanillaChanged then
@@ -2235,96 +2272,16 @@ StatsAPI.stats.getBaseStats = function()
     return StatsAPI.stats.BASE_STATS
 end
 
-local function BuildPlayerStatSnapshot(player)
-    return {
-        Tears = player.MaxFireDelay,
-        FixedTears = player.MaxFireDelay,
-        Damage = player.Damage,
-        Range = player.TearRange,
-        Luck = player.Luck,
-        Speed = player.MoveSpeed,
-        ShotSpeed = player.ShotSpeed
-    }
-end
-
--- Apply stat multiplier to actual player stat
+-- Multiply the player's current stat once. Nothing is registered, so the next cache
+-- evaluation of the stat replaces it, like the StatsAPI.stats.<stat>.applyMultiplier functions.
 function StatsAPI.stats.unifiedMultipliers:ApplyStatMultiplier(player, statType, totalMultiplier)
     if not player or not statType or not totalMultiplier then return end
 
-    statType = NormalizeStatType(statType)
-    StatsAPI.printDebug(string.format("Applying %s multiplier %.2fx to player", statType, totalMultiplier))
-
-    local originalValues = BuildPlayerStatSnapshot(player)
-
-    StatsAPI.printDebug(string.format("Original values - Tears: %.2f, Damage: %.2f, Range: %.2f, Luck: %.2f, Speed: %.2f, ShotSpeed: %.2f",
-        originalValues.Tears, originalValues.Damage, originalValues.Range, originalValues.Luck, originalValues.Speed, originalValues.ShotSpeed))
-
-    if statType == "Tears" then
-        StatsAPI.stats.tears.applyMultiplier(player, totalMultiplier, nil, false)
-    elseif statType == "FixedTears" then
-        StatsAPI.stats.fixedTears.applyMultiplier(player, totalMultiplier, nil, false)
-    elseif statType == "Damage" then
-        StatsAPI.stats.damage.applyMultiplier(player, totalMultiplier, nil, false)
-    elseif statType == "Range" then
-        StatsAPI.stats.range.applyMultiplier(player, totalMultiplier, nil, false)
-    elseif statType == "Luck" then
-        StatsAPI.stats.luck.applyMultiplier(player, totalMultiplier, nil, false)
-    elseif statType == "Speed" then
-        StatsAPI.stats.speed.applyMultiplier(player, totalMultiplier, nil, false)
-    elseif statType == "ShotSpeed" then
-        StatsAPI.stats.shotSpeed.applyMultiplier(player, totalMultiplier, nil, false)
+    local applyMultiplier = GetStatApplier(statType, "multiplier")
+    if applyMultiplier then
+        applyMultiplier(player, totalMultiplier, nil, false)
+        StatsAPI.printDebug(string.format("Applied %s multiplier %.2fx", tostring(statType), totalMultiplier))
     end
-
-    player:AddCacheFlags(CacheFlag.CACHE_ALL)
-    player:EvaluateItems()
-
-    local newValues = BuildPlayerStatSnapshot(player)
-
-    StatsAPI.printDebug(string.format("New values - Tears: %.2f, Damage: %.2f, Range: %.2f, Luck: %.2f, Speed: %.2f, ShotSpeed: %.2f",
-        newValues.Tears, newValues.Damage, newValues.Range, newValues.Luck, newValues.Speed, newValues.ShotSpeed))
-
-    if newValues[statType] == originalValues[statType] then
-        StatsAPI.printDebug(string.format("WARNING: %s value did not change, forcing direct update", statType))
-
-        if statType == "Tears" then
-            local baseSPS = _safeSPSFromFireDelay(originalValues.Tears)
-            local targetSPS = baseSPS * totalMultiplier
-            local newFireDelay = _safeFireDelayFromSPS(targetSPS)
-            player.MaxFireDelay = newFireDelay
-            StatsAPI.printDebug(string.format("Direct update: MaxFireDelay %.2f -> %.2f", originalValues.Tears, newFireDelay))
-        elseif statType == "FixedTears" then
-            local newFireDelay = _clampFireDelay(originalValues.FixedTears * totalMultiplier)
-            player.MaxFireDelay = newFireDelay
-            StatsAPI.printDebug(string.format("Direct update: MaxFireDelay %.2f -> %.2f", originalValues.FixedTears, newFireDelay))
-        elseif statType == "Damage" then
-            local newDamage = originalValues.Damage * totalMultiplier
-            player.Damage = newDamage
-            StatsAPI.stats.damage.applyPoisonDamageMultiplier(player, totalMultiplier)
-            StatsAPI.printDebug(string.format("Direct update: Damage %.2f -> %.2f", originalValues.Damage, newDamage))
-        elseif statType == "Range" then
-            local newRange = originalValues.Range * totalMultiplier
-            player.TearRange = newRange
-            StatsAPI.printDebug(string.format("Direct update: Range %.2f -> %.2f", originalValues.Range, newRange))
-        elseif statType == "Luck" then
-            local newLuck = originalValues.Luck * totalMultiplier
-            player.Luck = newLuck
-            StatsAPI.printDebug(string.format("Direct update: Luck %.2f -> %.2f", originalValues.Luck, newLuck))
-        elseif statType == "Speed" then
-            local newSpeed = originalValues.Speed * totalMultiplier
-            local appliedSpeed = ClampMoveSpeed(newSpeed)
-            player.MoveSpeed = appliedSpeed
-            StatsAPI.printDebug(string.format("Direct update: Speed %.2f -> %.2f (raw %.2f)", originalValues.Speed, appliedSpeed, newSpeed))
-        elseif statType == "ShotSpeed" then
-            local newShotSpeed = originalValues.ShotSpeed * totalMultiplier
-            player.ShotSpeed = newShotSpeed
-            StatsAPI.printDebug(string.format("Direct update: ShotSpeed %.2f -> %.2f", originalValues.ShotSpeed, newShotSpeed))
-        end
-
-        player:AddCacheFlags(CacheFlag.CACHE_ALL)
-        player:EvaluateItems()
-    end
-
-    StatsAPI.printDebug(string.format("Applied %s multiplier %.2fx and updated cache", statType, totalMultiplier))
 end
 
 -------------------------------------------------------------------------------
@@ -2365,6 +2322,9 @@ do
                 if statData and type(statData.totalAdditions) == "number" then
                     add = statData.totalAdditions
                 end
+
+                self[playerID].applied = self[playerID].applied or {}
+                self[playerID].applied[statType] = { total, add }
 
                 StatsAPI.printDebug(string.format(
                     "[Unified] Evaluating %s cache: add=%+.4f, mult=%.4fx",
@@ -2422,37 +2382,6 @@ do
         end
     end)
 
-    -- Auto-load/reset on game start
-    StatsAPI.mod:AddCallback(ModCallbacks.MC_POST_GAME_STARTED, function(_, isContinued)
-        if not isContinued then
-            -- New run: clear all data
-            -- Keep persisted settings intact; save happens naturally on later updates/exit.
-            StatsAPI:ClearRunData(true)
-            if StatsAPI.stats.multiplierDisplay then
-                StatsAPI.stats.multiplierDisplay:ResetForNewGame()
-            end
-            -- Reset unified multipliers for all known players
-            StatsAPI.stats.unifiedMultipliers._justLoaded = false
-            StatsAPI.printDebug("[Unified] New game: cleared all data")
-        else
-            -- Continue: load saved data
-            StatsAPI:LoadRunData()
-        end
-
-        local numPlayers = Game():GetNumPlayers()
-        for i = 0, numPlayers - 1 do
-            local player = Isaac.GetPlayer(i)
-            if player then
-                if isContinued then
-                    StatsAPI.stats.unifiedMultipliers:LoadFromSaveManager(player)
-                end
-                player:AddCacheFlags(CacheFlag.CACHE_ALL)
-                player:EvaluateItems()
-            end
-        end
-        StatsAPI.printDebug("[Unified] Loaded multipliers for all players on POST_GAME_STARTED")
-    end)
-
     -- Map stat to cache flag
     local STAT_TO_CACHE_FLAG = {
         Damage = CacheFlag.CACHE_DAMAGE,
@@ -2464,7 +2393,7 @@ do
         ShotSpeed = CacheFlag.CACHE_SHOTSPEED
     }
 
-    -- Queue a cache update for a specific stat to be processed next frame
+    -- Queue a cache update for a specific stat (flushed in MC_POST_UPDATE at the end of this file)
     function StatsAPI.stats.unifiedMultipliers:QueueCacheUpdate(player, statType)
         if not player or not statType then return end
         statType = NormalizeStatType(statType)
@@ -2475,55 +2404,6 @@ do
         self._hasPending = true
         StatsAPI.printDebug(string.format("[Unified] Queued cache update for %s (flag %d)", statType, flag))
     end
-
-    -- Flush all queued cache updates safely in POST_UPDATE
-    StatsAPI.mod:AddCallback(ModCallbacks.MC_POST_UPDATE, function()
-        if not StatsAPI.stats or not StatsAPI.stats.unifiedMultipliers or not StatsAPI.stats.unifiedMultipliers._hasPending then
-            return
-        end
-        local um = StatsAPI.stats.unifiedMultipliers
-        local numPlayers = Game():GetNumPlayers()
-        for i = 0, numPlayers - 1 do
-            local player = Isaac.GetPlayer(i)
-            if player then
-                local playerID = StatsAPI:GetPlayerInstanceKey(player)
-                if um[playerID] and um[playerID].pendingCache then
-                    local combined = 0
-                    local hadPending = false
-                    for flag, pending in pairs(um[playerID].pendingCache) do
-                        if pending then
-                            hadPending = true
-                            if type(flag) == "number" then
-                                -- Cache flags are bit values; summing unique flags is equivalent to bitwise OR.
-                                combined = combined + flag
-                            else
-                                combined = CacheFlag.CACHE_ALL
-                            end
-                        end
-                    end
-                    if hadPending and combined == 0 then
-                        combined = CacheFlag.CACHE_ALL
-                    end
-                    if combined ~= 0 then
-                        StatsAPI.printDebug(string.format(
-                            "[Unified] Flushing pending cache for %s (mask %d)",
-                            tostring(playerID),
-                            combined
-                        ))
-                        player:AddCacheFlags(combined)
-                        player:EvaluateItems()
-                        if um._justLoaded then
-                            player:AddCacheFlags(CacheFlag.CACHE_ALL)
-                            player:EvaluateItems()
-                        end
-                        um[playerID].pendingCache = {}
-                    end
-                end
-            end
-        end
-        um._hasPending = false
-        um._justLoaded = false
-    end)
 end
 
 -- =============================================================================
@@ -2532,7 +2412,7 @@ end
 -- "캐릭터(character) 종속" vs "플레이어(player) 종속" 차이:
 --   · unifiedMultipliers  — 데이터 키: player.InitSeed (캐릭터 엔터티)
 --     캐릭터 엔터티가 바뀌면 데이터도 사라짐.
---   · playerMultipliers   — 데이터 키: player:GetPlayerNum() (코옵 슬롯 번호)
+--   · playerMultipliers   — 데이터 키: StatsAPI:GetPlayerSlot(player) (코옵 슬롯 번호)
 --     같은 슬롯이면 캐릭터가 바뀌어도 데이터가 유지됨.
 --     예: Tainted Lazarus 플립 — 두 폼이 슬롯 0을 공유하므로 같은 데이터 사용.
 --
@@ -2606,6 +2486,7 @@ local function _pmEnsureSlot(pm, player)
             additiveMultipliers = {},
             statTotals          = {},
             pendingCache        = {},
+            applied             = {},
         }
         StatsAPI.printDebug("[playerMult] Initialized slot " .. k)
     end
@@ -2695,7 +2576,7 @@ end
 
 -- 배율 등록/덮어쓰기. MC_EVALUATE_CACHE에서 반복 호출해도 안전.
 function StatsAPI.stats.playerMultipliers:SetMultiplier(player, sourceKey, statType, multiplier, description)
-    if not player or not sourceKey or not statType or type(multiplier) ~= "number" then
+    if not player or not sourceKey or not statType or not StatsAPI.IsFinite(multiplier) then
         StatsAPI.printError("playerMultipliers.SetMultiplier: Invalid parameters")
         return
     end
@@ -2717,18 +2598,22 @@ end
 
 -- 기존 배율에 factor를 곱해서 누적한다. (없으면 1.0 기준)
 function StatsAPI.stats.playerMultipliers:MultiplyMultiplier(player, sourceKey, statType, factor, description)
-    if not player or not sourceKey or not statType or type(factor) ~= "number" then
+    if not player or not sourceKey or not statType or not StatsAPI.IsFinite(factor) then
         StatsAPI.printError("playerMultipliers.MultiplyMultiplier: Invalid parameters")
         return nil
     end
     statType = NormalizeStatType(statType)
     local k, data = _pmEnsureSlot(self, player)
     if not k then return nil end
-    if not data.multipliers[sourceKey] then data.multipliers[sourceKey] = {} end
 
-    local existing = data.multipliers[sourceKey][statType]
+    local existing = data.multipliers[sourceKey] and data.multipliers[sourceKey][statType]
     local baseMultiplier = (existing and type(existing.value) == "number") and existing.value or 1.0
     local multiplied = baseMultiplier * factor
+    if not StatsAPI.IsFinite(multiplied) then
+        StatsAPI.printError("playerMultipliers.MultiplyMultiplier: Result is not a finite number")
+        return nil
+    end
+    if not data.multipliers[sourceKey] then data.multipliers[sourceKey] = {} end
 
     data.multipliers[sourceKey][statType] = {
         value       = multiplied,
@@ -2748,7 +2633,7 @@ end
 -- 덧셈 누적. 같은 sourceKey+statType을 다시 호출하면 값이 더해짐.
 -- 주로 MC_POST_PEFFECT_UPDATE에서 상태 변화 시점에만 1회 호출 권장.
 function StatsAPI.stats.playerMultipliers:SetAddition(player, sourceKey, statType, addition, description)
-    if not player or not sourceKey or not statType or type(addition) ~= "number" then
+    if not player or not sourceKey or not statType or not StatsAPI.IsFinite(addition) then
         StatsAPI.printError("playerMultipliers.SetAddition: Invalid parameters")
         return
     end
@@ -2773,7 +2658,7 @@ end
 -- 가산 배율 누적. 내부적으로 (multiplierValue - 1) 씩 더함.
 -- 예: 1.2를 3번 호출 → 내부 delta가 +0.6 누적 → 최종 1.6x 적용
 function StatsAPI.stats.playerMultipliers:SetAdditiveMultiplier(player, sourceKey, statType, multiplierValue, description)
-    if not player or not sourceKey or not statType or type(multiplierValue) ~= "number" then
+    if not player or not sourceKey or not statType or not StatsAPI.IsFinite(multiplierValue) then
         StatsAPI.printError("playerMultipliers.SetAdditiveMultiplier: Invalid parameters")
         return
     end
@@ -2944,41 +2829,6 @@ end
 -- 캐시 연동
 -- ----------------------------------------------------------------------------
 do
-    -- MC_POST_UPDATE: 큐에 쌓인 캐시 업데이트 플러시
-    StatsAPI.mod:AddCallback(ModCallbacks.MC_POST_UPDATE, function()
-        local pm = StatsAPI.stats and StatsAPI.stats.playerMultipliers
-        if not pm or not pm._hasPending then return end
-
-        local numPlayers = Game():GetNumPlayers()
-        for i = 0, numPlayers - 1 do
-            local player = Isaac.GetPlayer(i)
-            if player then
-                local k = _pmSlotKey(player)
-                local slotData = k and pm._slots[k]
-                if slotData and slotData.pendingCache then
-                    local combined  = 0
-                    local hadPending = false
-                    for flag, pending in pairs(slotData.pendingCache) do
-                        if pending and type(flag) == "number" then
-                            hadPending = true
-                            combined = combined + flag
-                        end
-                    end
-                    if hadPending then
-                        if combined == 0 then combined = CacheFlag.CACHE_ALL end
-                        player:AddCacheFlags(combined)
-                        player:EvaluateItems()
-                        slotData.pendingCache = {}
-                        StatsAPI.printDebug(string.format(
-                            "[playerMult] Flushed cache slot=%s mask=%d", k, combined
-                        ))
-                    end
-                end
-            end
-        end
-        pm._hasPending = false
-    end)
-
     -- MC_EVALUATE_CACHE: 슬롯 합산값을 실제 플레이어 스탯에 적용.
     -- unifiedMultipliers 콜백이 먼저 실행된 뒤 이 콜백이 실행됨.
     -- 적용 공식: current_stat * totalMult + totalAdd
@@ -3000,6 +2850,8 @@ do
                 if t then
                     local totalMult = t.totalMultiplier or 1.0
                     local totalAdd  = t.totalAdditions  or 0.0
+                    data.applied = data.applied or {}
+                    data.applied[statType] = { totalMult, totalAdd }
                     if not (totalMult == 1.0 and totalAdd == 0.0) then
                         if statType == "Damage" then
                             local cur = player.Damage
@@ -3048,19 +2900,164 @@ do
         pmOnEvaluateCache(player, cacheFlag)
     end)
 
-    -- MC_POST_GAME_STARTED: 새 게임 시작 시 슬롯 데이터 초기화
-    StatsAPI.mod:AddCallback(ModCallbacks.MC_POST_GAME_STARTED, function(_, isContinued)
-        local pm = StatsAPI.stats and StatsAPI.stats.playerMultipliers
-        if not pm then return end
+end
 
-        if not isContinued then
-            -- 새 런: 모든 슬롯 데이터 초기화 (설정은 유지)
-            pm._slots = {}
-            StatsAPI.printDebug("[playerMult] Cleared all slot data for new game")
-        else
-            -- 이어하기: 모드 콜백(MC_EVALUATE_CACHE 등)이 데이터를 다시 등록함
-            StatsAPI.printDebug("[playerMult] Continued game: slot data restored by mod callbacks")
+-------------------------------------------------------------------------------
+-- Cache Queue Flush (both systems)
+-------------------------------------------------------------------------------
+do
+    local um = StatsAPI.stats.unifiedMultipliers
+    local pm = StatsAPI.stats.playerMultipliers
+
+    -- Move a table's queued flags into mask and empty its queue
+    local function takePending(mask, data)
+        if data and data.pendingCache and next(data.pendingCache) then
+            for flag in pairs(data.pendingCache) do
+                mask[flag] = true
+            end
+            data.pendingCache = {}
         end
+    end
+
+    local function combineFlags(mask)
+        -- CACHE_ALL already holds the other bits, so it cannot be added to them
+        if mask[CacheFlag.CACHE_ALL] then
+            return CacheFlag.CACHE_ALL
+        end
+        local combined = 0
+        for flag in pairs(mask) do
+            combined = combined + flag
+        end
+        return combined
+    end
+
+    -- Mods that register their value in MC_EVALUATE_CACHE queue it again during every
+    -- evaluation, including ours. Keep only what that evaluation has not applied yet;
+    -- keeping the rest would evaluate forever.
+    local function dropApplied(system, data, totalsField, multiplierField)
+        if not data or not data.pendingCache then return end
+        for flag in pairs(data.pendingCache) do
+            local changed = false
+            for _, statType in ipairs(_PM_FLAG_TO_STATS[flag] or {}) do
+                local totals = data[totalsField] and data[totalsField][statType] or {}
+                local applied = data.applied and data.applied[statType] or {}
+                if (totals[multiplierField] or 1.0) ~= (applied[1] or 1.0)
+                    or (totals.totalAdditions or 0.0) ~= (applied[2] or 0.0) then
+                    changed = true
+                end
+            end
+            if not changed then
+                data.pendingCache[flag] = nil
+            end
+        end
+        if next(data.pendingCache) then
+            system._hasPending = true
+        end
+    end
+
+    StatsAPI.mod:AddCallback(ModCallbacks.MC_POST_UPDATE, function()
+        if not um._hasPending and not pm._hasPending then return end
+
+        local numPlayers = Game():GetNumPlayers()
+        for i = 0, numPlayers - 1 do
+            local player = Isaac.GetPlayer(i)
+            if player then
+                local mask = {}
+                takePending(mask, um[StatsAPI:GetPlayerInstanceKey(player)])
+                takePending(mask, pm._slots[_pmSlotKey(player)])
+                if next(mask) then
+                    if um._justLoaded then
+                        mask[CacheFlag.CACHE_ALL] = true
+                    end
+                    player:AddCacheFlags(combineFlags(mask))
+                    player:EvaluateItems()
+                end
+            end
+        end
+
+        um._justLoaded = false
+        um._hasPending = false
+        pm._hasPending = false
+        for i = 0, numPlayers - 1 do
+            local player = Isaac.GetPlayer(i)
+            if player then
+                dropApplied(um, um[StatsAPI:GetPlayerInstanceKey(player)], "statMultipliers", "totalApply")
+                dropApplied(pm, pm._slots[_pmSlotKey(player)], "statTotals", "totalMultiplier")
+            end
+        end
+    end)
+end
+
+-------------------------------------------------------------------------------
+-- Run Boundary
+--
+-- StatsAPI._runPhase: "ended" (MC_PRE_GAME_EXIT) -> "starting" (first player of the
+-- next run) -> "active" (MC_POST_GAME_STARTED).
+-- Data is keyed by InitSeed, and the same seed gives the same InitSeed, so data of the
+-- last run has to go before the next one registers anything. MC_POST_GAME_STARTED is too
+-- late for that: starting items are already registered by then.
+-------------------------------------------------------------------------------
+do
+    local um = StatsAPI.stats.unifiedMultipliers
+    local pm = StatsAPI.stats.playerMultipliers
+
+    local function beginRun()
+        for playerID, data in pairs(um) do
+            if _isPlayerEntries(data) then
+                um[playerID] = nil
+            end
+        end
+        um._hasPending = false
+        um._justLoaded = false
+        pm._previousSlots = pm._slots
+        pm._slots = {}
+        pm._hasPending = false
+        StatsAPI.stats.multiplierDisplay:ResetForNewGame()
+        StatsAPI._runPhase = "starting"
+    end
+
+    StatsAPI.mod:AddCallback(ModCallbacks.MC_POST_PLAYER_INIT, function()
+        if StatsAPI._runPhase ~= "starting" and StatsAPI._runPhase ~= "active" then
+            beginRun()
+        end
+    end)
+
+    -- REPENTOGON 2.0.0-unstable-2 only sends MC_POST_PLAYER_INIT while some mod listens to MC_USE_ITEM.
+    StatsAPI.mod:AddCallback(ModCallbacks.MC_USE_ITEM, function() end)
+
+    StatsAPI.mod:AddCallback(ModCallbacks.MC_POST_GAME_STARTED, function(_, isContinued)
+        if StatsAPI._runPhase ~= "starting" then
+            beginRun()
+        end
+        StatsAPI._runPhase = "active"
+        _achievementsEnabledCache = nil
+
+        local seedKnown, startSeed = pcall(function() return Game():GetSeeds():GetStartSeed() end)
+        startSeed = seedKnown and startSeed or nil
+
+        -- The save slot can differ from the one read at load, so a new run reads its settings too.
+        StatsAPI:LoadRunData()
+        if isContinued then
+            um:LoadAllPlayers()
+            -- Slot data is never saved. After a trip to the menu it is still in memory,
+            -- but it only belongs to the run it came from.
+            if startSeed and pm._runSeed == startSeed then
+                pm._slots = pm._previousSlots
+            end
+        else
+            StatsAPI:ClearRunData(true)
+        end
+        pm._previousSlots = nil
+        pm._runSeed = startSeed
+
+        for i = 0, Game():GetNumPlayers() - 1 do
+            local player = Isaac.GetPlayer(i)
+            if player then
+                player:AddCacheFlags(CacheFlag.CACHE_ALL)
+                player:EvaluateItems()
+            end
+        end
+        StatsAPI.printDebug("Run started: " .. (isContinued and "saved data loaded" or "data cleared"))
     end)
 end
 
