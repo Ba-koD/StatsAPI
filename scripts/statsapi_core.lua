@@ -26,7 +26,7 @@ else
 end
 
 StatsAPI.mod = mod
-StatsAPI.VERSION = "1.0.7" -- keep equal to <version> in metadata.xml
+StatsAPI.VERSION = "1.0.8" -- keep equal to <version> in metadata.xml
 StatsAPI.DEBUG = StatsAPI.DEBUG == true
 StatsAPI._runtimePendingNoticeChecked = false
 local DISPLAY_MODE_LAST = "last"
