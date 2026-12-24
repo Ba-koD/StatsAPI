@@ -149,9 +149,17 @@ Speed 상한 API:
 
 #### 2-5. 데미지/Poison 동기화
 
-- `player:GetTearPoisonDamage`와 `player:SetTearPoisonDamage` setter/getter가 존재하면,
-  데미지 캐시 적용 시 Poison 데미지도 같은 수식으로 같이 반영됩니다.
-- Unified Damage 적용식: `(base + add) * multiplier`
+- `player:GetTearPoisonDamage`와 `player:SetTearPoisonDamage`가 모두 존재하면
+  (setter는 REPENTOGON 전용), StatsAPI로 적용하는 모든 데미지 변경이 Poison 데미지에도
+  같이 반영됩니다. 게임은 이 값을 독/화상 틱과 파란 파리 같은 데미지 비례 효과에 사용합니다.
+- Poison 데미지는 항상 현재 `CACHE_DAMAGE` 평가에서 게임이 계산한 값을 기준으로 적용되므로,
+  바닐라 데미지 증감도 그대로 따라갑니다. StatsAPI가 적용할 값이 없으면(`1.0x`, `+0`)
+  Poison 데미지는 건드리지 않습니다.
+- Unified Damage 적용식: `(base + add) * multiplier` (Poison: `(poison + add) * multiplier`)
+- 플레이어 슬롯 Damage 적용식: `current * multiplier + add` (Poison도 같은 수식)
+- `StatsAPI.stats.damage.applyMultiplier/applyAddition`과 `Scaled` 변형도 같은 연산을
+  Poison 데미지에 적용합니다. `minDamage`로 데미지가 보정되면 Poison은 실제로 데미지에
+  적용된 변화량을 따라갑니다.
 
 ---
 
@@ -252,6 +260,72 @@ mod:AddCallback(ModCallbacks.MC_POST_PEFFECT_UPDATE, function(_, player)
 end)
 ```
 
+---
+
+<a id="kr-2-7-vanilla-multipliers"></a>
+#### 2-7. 바닐라 배수 (Rep / Rep+)
+
+`StatsAPI.VanillaMultipliers`는 HUD의 바닐라 배수 표시와 `Scaled` 헬퍼
+(`applyMultiplierScaled`, `applyAdditionScaled`)가 쓰는 바닐라 데미지/연사 배수를 가지고 있습니다.
+
+- 값은 EID(External Item Descriptions) 아이템 데이터를 따릅니다. EID는 Rep 값을 기본으로 두고
+  Rep+에서 바뀐 항목만 덮어쓰며, StatsAPI도 같은 방식을 씁니다.
+- 게임 버전은 EID와 같은 방식으로 감지합니다: `REPENTANCE_PLUS`, 또는 v1.9.7.7 이전 Rep+ 빌드를 위해
+  Rep+에만 있는 `FontRenderSettings` 클래스.
+- 현재 버전별로 값이 다른 바닐라 배수는 Star of Bethlehem 오라 데미지뿐입니다 (Rep `x1.8`, Rep+ `x1.2`).
+- 성스러운 오라(Hallowed Ground 똥, Holy Poop, 성스러운 딥, Star of Bethlehem)는 REPENTOGON에서는
+  `player:GetHallowedGroundCountdown()`으로, 그 외에는 위치 거리로 감지합니다.
+- D8 배수(데미지, 연사, 사거리, 이동 속도)는 REPENTOGON의 `player:GetD8*Modifier()`로 읽습니다.
+  REPENTOGON이 없으면 추적하지 않습니다.
+- 추적하지 않는 것: 한쪽 눈 전용 배수(The Peeper, The Scooper, Stye, Eye Drops), Succubus 오라, Cracked Crown.
+
+HUD의 "마지막 배수"는 스택처럼 동작합니다. 바닐라 출처(캐릭터, 아이템, 효과, 오라, D8)와 커스텀 배수는
+생길 때마다 스택 맨 위에 올라갑니다. 출처가 사라지면(예: 20/20이 Mutant Spider 연사 페널티를 없앰)
+스택에서 빠지고 그 아래 배수가 다시 "마지막 배수"로 표시됩니다. 값이 바뀐 출처(D8 재굴림)는 맨 위로 올라갑니다.
+종합 배수는 항상 현재 곱을 보여줍니다. 스탯에 남은 배수가 없으면(아무것도 없거나 덧셈만 있으면)
+`x1.00/x1.00`을 보여주지 않고 줄을 숨깁니다.
+배수는 소수 둘째 자리까지 표시하되, 1이 아닌 값이 `1.00`으로 반올림되면 셋째 자리까지 표시합니다
+(예: D8 `x0.997`).
+
+| 함수 | 설명 |
+|---|---|
+| `VanillaMultipliers:GetGameVersion()` | `"rep"` 또는 `"rep+"` |
+| `VanillaMultipliers:IsRepentancePlus()` | Rep+면 `true` |
+| `VanillaMultipliers:GetPlayerDamageMultiplier(player)` | 캐릭터 x 아이템 x 오라 x D8 데미지 배수 |
+| `VanillaMultipliers:GetPlayerFireRateMultiplier(player)` | 캐릭터 x 아이템 x 효과 x 오라 x D8 연사 배수 |
+| `VanillaMultipliers:GetPlayerRangeMultiplier(player)` | 바닐라 사거리 배수 (현재 D8만) |
+| `VanillaMultipliers:GetPlayerSpeedMultiplier(player)` | 바닐라 이동 속도 배수 (현재 D8만) |
+| `VanillaMultipliers:GetPlayerMultiplierSources(player, statType)` | 총합을 이루는 출처 목록 `{ key, value }` (`"Damage"`, `"Tears"`, `"Range"`, `"Speed"`) |
+| `VanillaMultipliers:GetItemDamageMultiplier(player, itemID)` | 아이템 하나의 데미지 배수 |
+| `VanillaMultipliers:GetItemFireRateMultiplier(player, itemID)` | 아이템 하나의 연사 배수 |
+| `VanillaMultipliers:ResolveMultiplier(value, player)` | 숫자/함수/버전별 값을 현재 버전 기준 숫자로 변환 |
+
+테이블: `CollectibleDamage`, `CharacterDamage`, `CollectibleFireRate`, `CharacterFireRate`,
+`NullEffectFireRate`, `AuraDamage`, `AuraFireRate`.
+각 값은 숫자, 숫자를 반환하는 `function(player)`(효과 없음은 `1` 반환), 또는 버전별 테이블입니다.
+`["rep+"]`를 생략하면 Rep+에서도 `rep` 값을 씁니다.
+
+```lua
+local VM = StatsAPI.VanillaMultipliers
+
+-- 두 버전 모두 같은 배수
+VM.CollectibleDamage[CollectibleType.COLLECTIBLE_SACRED_HEART] = 2.3
+
+-- 버전별로 다른 배수
+VM.AuraDamage.starOfBethlehem = { rep = 1.8, ["rep+"] = 1.2 }
+
+-- 조건이 있는 버전별 값 (Rep+는 rep 함수를 그대로 사용)
+VM.CollectibleFireRate[CollectibleType.COLLECTIBLE_SOY_MILK] = {
+    rep = function(player)
+        if player:HasCollectible(CollectibleType.COLLECTIBLE_ALMOND_MILK) then return 1 end
+        return 5.5
+    end,
+}
+
+local player = Isaac.GetPlayer(0)
+print(VM:GetGameVersion(), VM:GetPlayerDamageMultiplier(player), VM:GetPlayerFireRateMultiplier(player))
+```
+
 <a id="kr-3-runtime-flow"></a>
 ### 3) 내부 동작 순서
 
@@ -301,7 +375,7 @@ end)
   - 공용 스탯 유틸(`shared.lua`)
 
 - `scripts/lib/vanilla_multipliers.lua`
-  - 바닐라 캐릭터/아이템 배율 표
+  - 바닐라 캐릭터/아이템/오라 데미지·연사 배율 표 (EID 기준, Rep/Rep+ 구분)
   - 스케일 계산용 유틸 함수
 
 - `scripts/lib/damage_utils.lua`

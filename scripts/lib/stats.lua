@@ -152,12 +152,31 @@ local function _getVanillaDisplayMultiplier(player, statType)
     elseif statType == "Tears"
         and type(StatsAPI.VanillaMultipliers.GetPlayerFireRateMultiplier) == "function" then
         vanillaMultiplier = StatsAPI.VanillaMultipliers:GetPlayerFireRateMultiplier(player) or 1.0
+    elseif statType == "Range"
+        and type(StatsAPI.VanillaMultipliers.GetPlayerRangeMultiplier) == "function" then
+        vanillaMultiplier = StatsAPI.VanillaMultipliers:GetPlayerRangeMultiplier(player) or 1.0
+    elseif statType == "Speed"
+        and type(StatsAPI.VanillaMultipliers.GetPlayerSpeedMultiplier) == "function" then
+        vanillaMultiplier = StatsAPI.VanillaMultipliers:GetPlayerSpeedMultiplier(player) or 1.0
     end
 
     if type(vanillaMultiplier) ~= "number" or vanillaMultiplier <= 0 then
         return 1.0
     end
     return vanillaMultiplier
+end
+
+-- Individual vanilla sources ({ key, value }) behind _getVanillaDisplayMultiplier
+local function _getVanillaDisplaySources(player, statType)
+    if not player or not _isVanillaDisplayTrackingEnabled() then
+        return {}
+    end
+    if not StatsAPI
+        or type(StatsAPI.VanillaMultipliers) ~= "table"
+        or type(StatsAPI.VanillaMultipliers.GetPlayerMultiplierSources) ~= "function" then
+        return {}
+    end
+    return StatsAPI.VanillaMultipliers:GetPlayerMultiplierSources(player, statType) or {}
 end
 
 -- Add or update multiplier for a specific item and stat
@@ -711,7 +730,8 @@ function StatsAPI.stats.unifiedMultipliers:RecalculateStatMultiplier(player, sta
             statType,
             lastDisplayCurrentVal,
             totalMultiplierDisplay,
-            lastDisplayType
+            lastDisplayType,
+            lastDisplaySequence > 0
         )
     end
 
@@ -1033,7 +1053,7 @@ function StatsAPI.stats.multiplierDisplay:InitPlayer(player)
     end
 end
 
-function StatsAPI.stats.multiplierDisplay:UpdateFromUnifiedSystem(player, statType, currentValue, totalMult, currentType)
+function StatsAPI.stats.multiplierDisplay:UpdateFromUnifiedSystem(player, statType, currentValue, totalMult, currentType, hasMultiplier)
     if not player or not statType then return end
 
     self:InitPlayer(player)
@@ -1046,6 +1066,16 @@ function StatsAPI.stats.multiplierDisplay:UpdateFromUnifiedSystem(player, statTy
 
     if not self.playerData[playerID].unifiedData then
         self.playerData[playerID].unifiedData = {}
+    end
+
+    -- Every multiplier of this stat is gone (or only additions remain): hide the row.
+    -- Vanilla multipliers of the stat, if any, are shown again by the vanilla display sync.
+    if hasMultiplier == false then
+        local existing = self.playerData[playerID].unifiedData[statType]
+        if type(existing) == "table" and existing.isVanillaOnly ~= true then
+            self.playerData[playerID].unifiedData[statType] = nil
+        end
+        return
     end
 
     local storeType = currentType or "multiplier"
@@ -1109,7 +1139,8 @@ function StatsAPI.stats.multiplierDisplay:RefreshFromUnified(player)
 
     for statType, data in pairs(all) do
         local currentType = data.displayType or data.currentType or "multiplier"
-        if currentType ~= "addition" then
+        local sequence = tonumber(data.displaySequence) or tonumber(data.sequence) or 0
+        if currentType ~= "addition" and sequence > 0 then
             local current = 1.0
             if type(data.displayCurrent) == "number" then
                 current = data.displayCurrent
@@ -1351,7 +1382,7 @@ local function GetIconDisplayOffsetY()
     return 0
 end
 
-local VANILLA_DISPLAY_TRACKED_STATS = {"Damage", "Tears"}
+local VANILLA_DISPLAY_TRACKED_STATS = {"Damage", "Tears", "Range", "Speed"}
 
 local function GetUnifiedStatEntry(player, statType)
     if not player
@@ -1368,59 +1399,60 @@ local function GetUnifiedStatEntry(player, statType)
     return perPlayer and perPlayer.statMultipliers and perPlayer.statMultipliers[statType] or nil
 end
 
-local function HasActiveCustomContribution(player, statType)
-    if not player
-        or not StatsAPI
-        or not StatsAPI.stats
-        or not StatsAPI.stats.unifiedMultipliers
-        or type(StatsAPI.GetPlayerInstanceKey) ~= "function" then
-        return false
-    end
+local VANILLA_STACK_EPSILON = 0.00001
 
-    local unified = StatsAPI.stats.unifiedMultipliers
-    local playerID = StatsAPI:GetPlayerInstanceKey(player)
-    local perPlayer = unified and unified[playerID]
-    if type(perPlayer) ~= "table" then
-        return false
+local function GetUnifiedSequenceCounter(player)
+    local unified = StatsAPI and StatsAPI.stats and StatsAPI.stats.unifiedMultipliers
+    if not unified or type(StatsAPI.GetPlayerInstanceKey) ~= "function" then
+        return 0
     end
-
-    local function hasEnabledEntry(bucket)
-        if type(bucket) ~= "table" then
-            return false
-        end
-        for _, perItem in pairs(bucket) do
-            if type(perItem) == "table" then
-                local entry = perItem[statType]
-                if type(entry) == "table" and entry.disabled ~= true then
-                    return true
-                end
-            end
-        end
-        return false
-    end
-
-    if hasEnabledEntry(perPlayer.itemMultipliers) then
-        return true
-    end
-    if hasEnabledEntry(perPlayer.itemAdditions) then
-        return true
-    end
-    if hasEnabledEntry(perPlayer.itemAdditiveMultipliers) then
-        return true
-    end
-
-    return false
+    local perPlayer = unified[StatsAPI:GetPlayerInstanceKey(player)]
+    return type(perPlayer) == "table" and tonumber(perPlayer.sequenceCounter) or 0
 end
 
-local function GetVanillaDisplayChangeMultiplier(previousTotal, currentTotal)
-    local prev = type(previousTotal) == "number" and previousTotal or 1.0
-    local current = type(currentTotal) == "number" and currentTotal or 1.0
-
-    if math.abs(prev) <= 0.00001 then
-        return current
+-- Vanilla multiplier sources are kept as a stack (bottom -> top) in the order they
+-- appeared. A source that disappears is removed wherever it is, so the one below it
+-- becomes the "last" multiplier again; a source whose value changes moves to the top.
+-- Each entry records the custom sequence counter at push time, so it can be ordered
+-- against custom multipliers (a custom entry with sequence > entry.sequence is newer).
+local function SyncVanillaDisplayStack(player, data, statType, sources)
+    if type(data.vanillaStack) ~= "table" then
+        data.vanillaStack = {}
     end
 
-    return current / prev
+    local present = {}
+    for _, source in ipairs(sources) do
+        present[source.key] = source.value
+    end
+
+    local changed = false
+    local nextStack = {}
+    local kept = {}
+    for _, entry in ipairs(data.vanillaStack[statType] or {}) do
+        local value = present[entry.key]
+        if type(value) == "number" and math.abs(value - entry.value) <= VANILLA_STACK_EPSILON then
+            nextStack[#nextStack + 1] = entry
+            kept[entry.key] = true
+        else
+            changed = true
+        end
+    end
+
+    local sequence = GetUnifiedSequenceCounter(player)
+    for _, source in ipairs(sources) do
+        if not kept[source.key] then
+            nextStack[#nextStack + 1] = { key = source.key, value = source.value, sequence = sequence }
+            changed = true
+        end
+    end
+
+    data.vanillaStack[statType] = nextStack
+    return nextStack[#nextStack], changed
+end
+
+local function GetVanillaStackTop(data, statType)
+    local stack = type(data) == "table" and type(data.vanillaStack) == "table" and data.vanillaStack[statType] or nil
+    return stack and stack[#stack] or nil
 end
 
 local function SyncVanillaOnlyDisplayData(player, data)
@@ -1440,30 +1472,30 @@ local function SyncVanillaOnlyDisplayData(player, data)
     local currentFrame = Game():GetFrameCount()
 
     for _, statType in ipairs(VANILLA_DISPLAY_TRACKED_STATS) do
+        local sources = trackingEnabled and _getVanillaDisplaySources(player, statType) or {}
+        local top, stackChanged = SyncVanillaDisplayStack(player, data, statType, sources)
+        if stackChanged then
+            changed = true
+        end
+
         local vanillaMult = trackingEnabled and _getVanillaDisplayMultiplier(player, statType) or 1.0
         local prevVanillaMult = data.vanillaSnapshot[statType]
         if type(prevVanillaMult) ~= "number" then
             prevVanillaMult = 1.0
         end
-        if math.abs(vanillaMult - prevVanillaMult) > 0.00001 then
+        if math.abs(vanillaMult - prevVanillaMult) > VANILLA_STACK_EPSILON then
             changed = true
         end
         data.vanillaSnapshot[statType] = vanillaMult
 
         local existing = data.unifiedData[statType]
-        local hasActiveCustom = HasActiveCustomContribution(player, statType)
-        local shouldShowVanillaOnly = trackingEnabled and vanillaMult ~= 1.0 and not hasActiveCustom
+        local hasCustomRow = type(existing) == "table" and existing.isVanillaOnly ~= true
+        local shouldShowVanillaOnly = trackingEnabled and top ~= nil and not hasCustomRow
 
         if shouldShowVanillaOnly then
-            local currentDisplay = vanillaMult
-            if math.abs(vanillaMult - prevVanillaMult) > 0.00001 then
-                currentDisplay = GetVanillaDisplayChangeMultiplier(prevVanillaMult, vanillaMult)
-            elseif type(existing) == "table" and type(existing.current) == "number" then
-                currentDisplay = existing.current
-            end
-
+            local currentDisplay = top.value
             local prevCurrent = type(existing) == "table" and existing.current or nil
-            if type(prevCurrent) ~= "number" or math.abs(prevCurrent - currentDisplay) > 0.00001 then
+            if type(prevCurrent) ~= "number" or math.abs(prevCurrent - currentDisplay) > VANILLA_STACK_EPSILON then
                 changed = true
             end
             data.unifiedData[statType] = {
@@ -1514,13 +1546,24 @@ local function IsRenderableCurrentData(current, currentType)
         and currentType ~= "addition"
 end
 
-local function GetLiveDisplayCurrent(player, statType, fallbackCurrent, fallbackType)
+local function GetLiveDisplayCurrent(player, statType, fallbackCurrent, fallbackType, vanillaTop)
     local statEntry = GetUnifiedStatEntry(player, statType)
+    local customSequence = nil
     if type(statEntry) == "table" then
-        local sequence = statEntry.displaySequence
-        if type(sequence) ~= "number" then
-            sequence = statEntry.sequence
+        customSequence = statEntry.displaySequence
+        if type(customSequence) ~= "number" then
+            customSequence = statEntry.sequence
         end
+    end
+
+    -- A vanilla source pushed after the newest custom multiplier is the "last" one
+    if type(vanillaTop) == "table"
+        and (type(customSequence) ~= "number" or customSequence <= 0 or vanillaTop.sequence >= customSequence) then
+        return vanillaTop.value, "multiplier"
+    end
+
+    if type(statEntry) == "table" then
+        local sequence = customSequence
         if type(sequence) ~= "number" or sequence <= 0 then
             return fallbackCurrent, fallbackType
         end
@@ -1653,6 +1696,15 @@ local function GetHUDTimingFrames()
     return holdFrames, displayFrames, fadeInFrames, fadeOutFrames
 end
 
+-- Two decimals, but a multiplier that is not 1 never rounds to "1.00" (e.g. D8 x0.997)
+local function FormatMultiplierNumber(value)
+    local text = string.format("%.2f", value)
+    if text == "1.00" and math.abs(value - 1.0) >= 0.0005 then
+        text = string.format("%.3f", value)
+    end
+    return text
+end
+
 -- Render a single multiplier stat
 local function RenderMultiplierStat(statType, currentValue, totalMult, currentType, pos, alpha, displayMode)
     if type(currentValue) ~= "number" or type(totalMult) ~= "number" then
@@ -1673,16 +1725,16 @@ local function RenderMultiplierStat(statType, currentValue, totalMult, currentTy
         if currentType == "add_mult" or currentType == "remove_mult" then
             currentText = string.format("%+0.2f", currentValue)
         else
-            currentText = string.format("x%.2f", currentValue)
+            currentText = "x" .. FormatMultiplierNumber(currentValue)
         end
     end
 
     local totalValue = nil
     if showTotal then
         if showCurrent and currentText ~= nil then
-            totalValue = string.format("/x%.2f", totalMult)
+            totalValue = "/x" .. FormatMultiplierNumber(totalMult)
         else
-            totalValue = string.format("x%.2f", totalMult)
+            totalValue = "x" .. FormatMultiplierNumber(totalMult)
         end
     end
 
@@ -1952,7 +2004,8 @@ function StatsAPI.stats.multiplierDisplay:RenderPlayer(player, renderIndex, hasB
                 player,
                 statType,
                 multiplierData.current,
-                multiplierData.currentType
+                multiplierData.currentType,
+                GetVanillaStackTop(data, statType)
             )
 
             RenderMultiplierStat(statType, currentDisplay, totalDisplay, currentTypeDisplay, pos, alpha, renderMode)
@@ -2246,6 +2299,7 @@ function StatsAPI.stats.unifiedMultipliers:ApplyStatMultiplier(player, statType,
         elseif statType == "Damage" then
             local newDamage = originalValues.Damage * totalMultiplier
             player.Damage = newDamage
+            StatsAPI.stats.damage.applyPoisonDamageMultiplier(player, totalMultiplier)
             StatsAPI.printDebug(string.format("Direct update: Damage %.2f -> %.2f", originalValues.Damage, newDamage))
         elseif statType == "Range" then
             local newRange = originalValues.Range * totalMultiplier

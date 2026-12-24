@@ -51,6 +51,32 @@ asks for them.
   `current * playerMult + playerAdd`.
 - Poison damage should follow the same final formula as damage for the relevant
   layer.
+- Always read the current `player:GetTearPoisonDamage()` value. The game
+  recomputes it on every `CACHE_DAMAGE` evaluation, just like `player.Damage`.
+  Never cache a poison "base" value: that pins poison and blue fly damage to the
+  first value seen and hides every later damage change.
+- Do not call `SetTearPoisonDamage` when there is nothing to apply (`1.0x`, `+0`).
+
+## Vanilla Multipliers
+
+- `scripts/lib/vanilla_multipliers.lua` values follow EID item data
+  (`descriptions/ab+`, `rep`, `rep+`/`rgon` `item_data.lua`, loaded in that order;
+  each later file replaces whole entries). Re-check against EID when updating values.
+- Game version detection mirrors EID: `REPENTANCE_PLUS` or `FontRenderSettings`
+  (Rep+ builds before v1.9.7.7 have no `REPENTANCE_PLUS`).
+- A multiplier value is a number, `function(player)`, or `{ rep = v, ["rep+"] = v }`.
+  Rep+ falls back to `rep`. Keep the public table names and this value shape.
+- The HUD calls `GetPlayerMultiplierSources` and the `GetPlayer*Multiplier` totals every
+  render frame; keep them cheap (aura detection is cached per game frame). Totals must stay
+  the product of `GetPlayerMultiplierSources`.
+- HUD "last" multiplier is a stack: vanilla sources live in
+  `multiplierDisplay.playerData[id].vanillaStack[stat]` and record the unified
+  `sequenceCounter` at push time; `GetLiveDisplayCurrent` shows whichever of the vanilla
+  top and the newest custom entry is newer. Removed sources pop back to the previous one.
+- D8 is REPENTOGON-only (`GetD8*Modifier`); `GetD8FireDelayModifier` multiplies fire rate.
+- A stat row is shown only while it has a multiplier (custom multiplier/additive multiplier
+  with a sequence, or a vanilla source). `RecalculateStatMultiplier` passes
+  `hasMultiplier` to `UpdateFromUnifiedSystem`, which drops the row when it is `false`.
 
 ## Persistence
 

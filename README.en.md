@@ -147,9 +147,18 @@ Speed cap APIs:
 
 #### 2-5. Damage/Poison Synchronization
 
-- If both `player:GetTearPoisonDamage` and `player:SetTearPoisonDamage` exist,
-  Poison damage is updated alongside unified damage cache application.
-- Unified damage formula: `(base + add) * multiplier`
+- If both `player:GetTearPoisonDamage` and `player:SetTearPoisonDamage` exist
+  (the setter is REPENTOGON-only), every damage change made through StatsAPI is
+  applied to tear poison damage as well. The game uses that value for poison/burn
+  ticks and damage-scaled effects such as blue flies.
+- Poison damage is always derived from the value the game computed in the current
+  `CACHE_DAMAGE` evaluation, so vanilla damage ups/downs keep flowing into it.
+  When StatsAPI has nothing to apply (`1.0x`, `+0`), poison damage is left untouched.
+- Unified damage formula: `(base + add) * multiplier` (poison: `(poison + add) * multiplier`)
+- Player-slot damage formula: `current * multiplier + add` (poison uses the same formula)
+- `StatsAPI.stats.damage.applyMultiplier/applyAddition` and their `Scaled` variants
+  apply the same operation to poison damage. If `minDamage` clamps the damage,
+  poison follows the change that was actually applied to damage.
 
 ---
 
@@ -249,6 +258,75 @@ mod:AddCallback(ModCallbacks.MC_POST_PEFFECT_UPDATE, function(_, player)
 end)
 ```
 
+---
+
+<a id="en-2-7-vanilla-multipliers"></a>
+#### 2-7. Vanilla Multipliers (Rep / Rep+)
+
+`StatsAPI.VanillaMultipliers` holds the vanilla damage and fire rate multipliers used by the HUD
+(vanilla display tracking) and by the `Scaled` helpers (`applyMultiplierScaled`, `applyAdditionScaled`).
+
+- Values follow EID (External Item Descriptions) item data. EID stores Rep values and lets Rep+
+  override only what changed; StatsAPI uses the same layering.
+- The game version is detected the same way EID does: `REPENTANCE_PLUS`, or the Rep+-only
+  `FontRenderSettings` class for Rep+ builds older than v1.9.7.7.
+- Currently the only vanilla multiplier that differs between versions is the Star of Bethlehem
+  aura damage (Rep `x1.8`, Rep+ `x1.2`).
+- Hallowed auras (Hallowed Ground poop, Holy Poop, holy Dip, Star of Bethlehem) are detected with
+  `player:GetHallowedGroundCountdown()` on REPENTOGON, and with position checks otherwise.
+- D8 multipliers (damage, fire rate, range, speed) are read from REPENTOGON's
+  `player:GetD8*Modifier()` getters; without REPENTOGON they are not tracked.
+- Not tracked: per-eye multipliers (The Peeper, The Scooper, Stye, Eye Drops), the Succubus aura,
+  and Cracked Crown.
+
+HUD "last" multiplier works like a stack. Each vanilla source (character, item, effect, aura, D8)
+and each custom multiplier is pushed when it appears. When a source disappears (for example
+20/20 removing the Mutant Spider fire rate penalty), it is removed from the stack and the one
+below it is shown as "last" again. A source whose value changes (D8 reroll) moves to the top.
+The final multiplier always shows the current product. When no multiplier is left for a stat
+(nothing, or only flat additions), its row is hidden instead of showing `x1.00/x1.00`.
+Multipliers are shown with two decimals, or three when two would round a real change to
+`1.00` (for example D8 `x0.997`).
+
+| Function | Description |
+|---|---|
+| `VanillaMultipliers:GetGameVersion()` | `"rep"` or `"rep+"` |
+| `VanillaMultipliers:IsRepentancePlus()` | `true` on Rep+ |
+| `VanillaMultipliers:GetPlayerDamageMultiplier(player)` | Character x items x aura x D8 damage multiplier |
+| `VanillaMultipliers:GetPlayerFireRateMultiplier(player)` | Character x items x effects x aura x D8 fire rate multiplier |
+| `VanillaMultipliers:GetPlayerRangeMultiplier(player)` | Vanilla range multiplier (currently D8 only) |
+| `VanillaMultipliers:GetPlayerSpeedMultiplier(player)` | Vanilla speed multiplier (currently D8 only) |
+| `VanillaMultipliers:GetPlayerMultiplierSources(player, statType)` | Sources behind the totals as `{ key, value }` (`"Damage"`, `"Tears"`, `"Range"`, `"Speed"`) |
+| `VanillaMultipliers:GetItemDamageMultiplier(player, itemID)` | Damage multiplier of one item |
+| `VanillaMultipliers:GetItemFireRateMultiplier(player, itemID)` | Fire rate multiplier of one item |
+| `VanillaMultipliers:ResolveMultiplier(value, player)` | Resolves a number, function or per-version value |
+
+Tables: `CollectibleDamage`, `CharacterDamage`, `CollectibleFireRate`, `CharacterFireRate`,
+`NullEffectFireRate`, `AuraDamage`, `AuraFireRate`.
+Each value is a number, a `function(player)` returning a number (return `1` for "no effect"),
+or a per-version table. When `["rep+"]` is omitted, Rep+ uses the `rep` value.
+
+```lua
+local VM = StatsAPI.VanillaMultipliers
+
+-- Same multiplier on both versions
+VM.CollectibleDamage[CollectibleType.COLLECTIBLE_SACRED_HEART] = 2.3
+
+-- Different multiplier per version
+VM.AuraDamage.starOfBethlehem = { rep = 1.8, ["rep+"] = 1.2 }
+
+-- Per-version value with a condition (Rep+ falls back to the rep function)
+VM.CollectibleFireRate[CollectibleType.COLLECTIBLE_SOY_MILK] = {
+    rep = function(player)
+        if player:HasCollectible(CollectibleType.COLLECTIBLE_ALMOND_MILK) then return 1 end
+        return 5.5
+    end,
+}
+
+local player = Isaac.GetPlayer(0)
+print(VM:GetGameVersion(), VM:GetPlayerDamageMultiplier(player), VM:GetPlayerFireRateMultiplier(player))
+```
+
 <a id="en-3-runtime-flow"></a>
 ### 3) Runtime Flow
 
@@ -298,7 +376,7 @@ end)
   - Shared stat helpers (`shared.lua`)
 
 - `scripts/lib/vanilla_multipliers.lua`
-  - Vanilla character/item multiplier tables
+  - Vanilla character/item/aura damage and fire rate multiplier tables (EID-based, Rep/Rep+)
   - Scaling utility functions
 
 - `scripts/lib/damage_utils.lua`
